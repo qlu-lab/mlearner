@@ -19,6 +19,7 @@ It introduces the concept of **polygenic efficacy**, defined by the aggregate co
 - Fold-splitting for bias-robust estimation
 - Estimated PES-by-treatment interaction effect and average treatment effect in each subgroup
 - FIS (Feature Importance Scores, per-covariate association with CATE)
+- **Adjustment for genetic ancestry (principal components) and other covariates** (`--covariates`, `--residualize_prs`). See the [ancestry-adjustment vignette](vignettes/ancestry_adjustment.md).
 - Optional subgroup effect plots
 
 ### Basic Example
@@ -95,6 +96,14 @@ PRS1	PRS2	PRS3	PRS4	PRS5	PRS6
 -1.265	-1.360	-0.574	0.189	-1.671	1.108
 -0.687	-0.665	1.627	-0.733	-0.078	-0.490
 ```
+- **`pcs.txt`** *(optional, passed with `--covariates`)*: an NxK numeric matrix of covariates with a header row, typically the top genetic PCs computed **within the analyzed sample**. It can also include other numeric covariates, such as genotyping batch or site dummies. Example:
+```
+PC1	PC2	PC3	PC4	PC5	PC6	PC7	PC8	PC9	PC10
+-0.0123	0.0045	0.0031	-0.0102	0.0009	0.0050	-0.0021	0.0013	0.0007	-0.0040
+...
+```
+
+> All input files must have the same individuals **in the same row order**. They contain no ID column.
 
 ## 💻 Usage
 
@@ -109,6 +118,8 @@ Rscript M_Learner_I.R \
   --base_learners <method> \
   --quantile_cutoffs <values> \
   --significance_level <value> \
+  [--covariates <file>] \
+  [--residualize_prs] \
   [--plot_file <file>] \
   [--fis_file <file>] \
   --output_path <value> 
@@ -118,7 +129,7 @@ Rscript M_Learner_I.R \
 
 - `--outcome` — Outcome file path (e.g., `Y.txt`)
 - `--treatment` — Treatment indicator file path (e.g., `D.txt`)
-- `--prs` — PRS/covariates file path (e.g., `Z.txt`)
+- `--prs` — PRS file path (e.g., `prs.txt`)
 - `--num_folds` — Number of folds for cross-fitting (e.g., `5`)
 - `--seed` — Random seed for reproducibility (e.g., `123`)
 - `--prop_learner` — Propensity score learner: `constant`, `lasso`, `random_forest`, `tree`, `svm`, or `logit`
@@ -129,8 +140,28 @@ Rscript M_Learner_I.R \
 
 ### Optional Arguments
 
+- `--covariates`: covariate file (e.g., `pcs.txt` with genetic PCs). The PES×T test, subgroup ATEs and FIS are adjusted for covariate main effects **and covariate×treatment interactions**.
+- `--residualize_prs`: regress each PRS on `--covariates` and build the PES from the residuals, which removes linear ancestry gradients from the PRS. Recommended together with `--covariates`.
 - `--plot_file` — Output path for subgroup treatment effect plot (PNG format)
 - `--fis_file` — Output path for Feature Importance Scores (text file)
+
+## 🌍 Controlling for genetic ancestry
+
+Restricting the analysis to one continental ancestry group (for example, European ancestry) does **not** fully remove ancestry confounding. Ancestry still varies within such groups, and PRS are often correlated with these within-group gradients. In an RCT, randomization protects the average treatment effect but not tests of effect modification. If an ancestry gradient that correlates with the PRS also correlates with factors that modify treatment response, it can create a spurious PES×T signal.
+
+To adjust, compute the top genetic PCs within your analyzed sample and run:
+
+```bash
+Rscript M_Learner_I.R \
+  --outcome Y.txt --treatment D.txt --prs prs.txt \
+  --covariates pcs.txt --residualize_prs \
+  --num_folds 5 --seed 123 --prop_learner constant --base_learners svm \
+  --quantile_cutoffs 0.3333,0.6667 --significance_level 0.05 --output_path out/
+```
+
+The PES×T estimate (`beta.2`) is then the PES-by-treatment interaction conditional on PC-by-treatment interactions. The PC×T estimates are written to `covariate_x_T.csv`.
+
+📖 **[Full vignette](vignettes/ancestry_adjustment.md)**: how to compute and align PCs, a simulated example in which unadjusted analysis gives a false positive that PC adjustment removes (while a true genetic signal survives), a sensitivity analysis across the number of PCs, and limitations.
 
 ## 📊 Output
 
@@ -151,6 +182,7 @@ CSV files saved:
  - /tmp/ATE_in_each_group.csv
  - /tmp/feature_importance.csv
 ```
+- With `--covariates`, the console also prints a **Covariate x treatment interactions** table (e.g., PC1×T, …), which is saved as `covariate_x_T.csv`.
 ### Interpretation
 * We observed a significant PES×T interaction (beta = 0.86, 95% CB: 0.22–1.50, P = 8.7×10⁻³), indicating that genetic variation captured by PES meaningfully modifies treatment response. Individuals with higher PES values show greater benefit from treatment (assuming that a higher treatment response value corresponds to a better clinical outcome).
 

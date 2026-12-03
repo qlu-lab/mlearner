@@ -183,11 +183,35 @@ get_vcov <- function(x, type = "const"){
 }
 
 # =========================
-# BLP 
+# Covariate helpers (e.g., genetic principal components)
+# =========================
+# Effect-modifier terms: covariates centered within the main sample. In the
+# Horvitz-Thompson weighted regression E[Y*H | Z, W] = CATE, so adding these
+# terms next to (S - mean(S)) makes beta.2 the PES-by-treatment interaction
+# *conditional on* covariate-by-treatment interactions (e.g., PC x T).
+center_covariates <- function(W){
+  if (is.null(W)) return(NULL)
+  Wc <- sweep(as.matrix(W), 2, colMeans(W), "-")
+  colnames(Wc) <- paste0("W.", make.names(colnames(W)))
+  as.data.frame(Wc)
+}
+
+# Residualize each PRS on the covariates (e.g., remove linear ancestry
+# gradients from the PRS before learning the PES). Uses neither Y nor D.
+residualize_on <- function(Z, W){
+  Z <- as.matrix(Z); W <- as.matrix(W)
+  out <- apply(Z, 2, function(z) stats::lm.fit(cbind(1, W), z)$residuals)
+  out <- matrix(out, nrow = nrow(Z), dimnames = list(NULL, colnames(Z)))
+  out
+}
+
+# =========================
+# BLP
 # =========================
 BLP <- function(D, Y, propensity_scores,
                 proxy_BCA, proxy_CATE,
                 X1_control = list(funs_Z = c("B"), covariates = NULL, fixed_effects = NULL),
+                effect_modifiers = NULL,
                 significance_level = 0.05){
 
   H <- (D - propensity_scores) / (propensity_scores * (1 - propensity_scores))
@@ -203,11 +227,16 @@ BLP <- function(D, Y, propensity_scores,
   colnames(X1H) <- paste0(colnames(X1H), ".H")
 
   X <- data.frame(X1H, beta.2 = proxy_CATE - mean(proxy_CATE))
+  em_names <- character(0)
+  if (!is.null(effect_modifiers)) {
+    X <- cbind(X, effect_modifiers)
+    em_names <- colnames(effect_modifiers)
+  }
   fit <- stats::lm(Y * H ~ ., data = X)
   vc  <- get_vcov(fit)
   ct  <- lmtest::coeftest(fit, vcov. = vc)
 
-  pick <- c("(Intercept)", "beta.2")
+  pick <- c("(Intercept)", "beta.2", em_names)
   keep <- ct[pick, 1:3, drop = FALSE]
   colnames(keep) <- c("Estimate", "Std. Error", "z value")
   z  <- stats::qnorm(1 - significance_level/2)
@@ -219,7 +248,7 @@ BLP <- function(D, Y, propensity_scores,
   generic <- cbind(keep[, "Estimate", drop = FALSE], ci, keep[, "Std. Error", drop = FALSE],
                    keep[, "z value", drop = FALSE],
                    "Pr(<z)" = p/2, "Pr(>z)" = p/2)
-  rownames(generic) <- c("beta.1", "beta.2")
+  rownames(generic) <- c("beta.1", "beta.2", em_names)
 
   structure(list(
     generic_targets = generic,
@@ -235,6 +264,7 @@ BLP <- function(D, Y, propensity_scores,
 SATES <- function(D, Y, propensity_scores,
                   proxy_BCA, proxy_CATE, membership,
                   X1_control = list(funs_Z = c("B"), covariates = NULL, fixed_effects = NULL),
+                  effect_modifiers = NULL,
                   significance_level = 0.05){
 
   groups <- 1 * membership
@@ -253,6 +283,9 @@ SATES <- function(D, Y, propensity_scores,
 
   X <- data.frame(X1H, groups)
   colnames(X) <- c(colnames(X1H), paste0("gamma.", seq_len(K)))
+  # Covariate-by-treatment terms (centered), so gamma.k are subgroup ATEs
+  # evaluated at the sample-average covariate (e.g., ancestry) profile.
+  if (!is.null(effect_modifiers)) X <- cbind(X, effect_modifiers)
 
   fit <- stats::lm(stats::as.formula(paste0("I(Y*H) ~ ", paste0(colnames(X), collapse = " + "), " + 0")),
                    data = cbind(Y = Y, X))
@@ -283,17 +316,21 @@ SATES <- function(D, Y, propensity_scores,
 # =========================
 # FIS (per-feature OLS t-stat)
 # =========================
-FIS <- function(Z, CATE, M_set){
-  # Returns a named numeric vector of t-stats (CATE ~ z) for each column of Z.
+FIS <- function(Z, CATE, M_set, W = NULL){
+  # Returns a named numeric vector of t-stats (CATE ~ z [+ W]) for each column
+  # of Z. If covariates W (e.g., genetic PCs) are supplied, each feature's
+  # association with the CATE is evaluated conditional on W.
   Z_M    <- Z[M_set, , drop = FALSE]
   CATE_M <- CATE[M_set]
+  W_M    <- if (is.null(W)) NULL else as.matrix(W)[M_set, , drop = FALSE]
   p <- ncol(Z_M)
   out <- rep(NA_real_, p)
   names(out) <- colnames(Z_M)
   for (j in seq_len(p)) {
     z <- Z_M[, j]
     if (length(unique(z)) <= 1) next
-    cf <- summary(lm(CATE_M ~ z))$coefficients
+    cf <- if (is.null(W_M)) summary(lm(CATE_M ~ z))$coefficients
+          else              summary(lm(CATE_M ~ z + W_M))$coefficients
     out[j] <- if (nrow(cf) >= 2) cf[2, 3] else NA_real_
   }
   out
@@ -326,7 +363,8 @@ quantile_group <- function(x, cutoffs){
 # Single fold computation
 # =========================
 single_fold <- function(Y, D, Z, A_set, M_set,
-                        propensity_score, base_learners, quantile_cutoffs){
+                        propensity_score, base_learners, quantile_cutoffs,
+                        W = NULL){
 
   bca  <- proxy_BCA(Z, D, Y, A_set, base_learners)
   cate <- proxy_CATE(Z, D, Y, A_set, base_learners, proxy_BCA = bca$estimates)
@@ -335,12 +373,21 @@ single_fold <- function(Y, D, Z, A_set, M_set,
   bca_M    <- bca$estimates[M_set]
   cate_M   <- cate$estimates$CATE[M_set]
 
-  X1_cfg_M <- list(funs_Z = c("B"), covariates = NULL, fixed_effects = NULL)
+  # Covariates W (e.g., genetic PCs) enter the main-sample regressions twice:
+  #  (i) W*H terms adjust for covariate effects on the outcome (baseline);
+  # (ii) centered W terms adjust for covariate-by-treatment interactions,
+  #      so beta.2 / gamma.k are not driven by, e.g., ancestry x treatment.
+  W_M  <- if (is.null(W)) NULL else as.matrix(W)[M_set, , drop = FALSE]
+  em_M <- center_covariates(W_M)
 
-  blp <- BLP(D[M_set], Y[M_set], pscore_M, bca_M, cate_M, X1_cfg_M)
+  X1_cfg_M <- list(funs_Z = c("B"), covariates = W_M, fixed_effects = NULL)
+
+  blp <- BLP(D[M_set], Y[M_set], pscore_M, bca_M, cate_M, X1_cfg_M,
+             effect_modifiers = em_M)
   mem <- quantile_group(cate_M, cutoffs = quantile_cutoffs)
-  sat <- SATES(D[M_set], Y[M_set], pscore_M, bca_M, cate_M, mem, X1_cfg_M)
-  fim <- FIS(Z, CATE = cate$estimates$CATE, M_set = M_set)
+  sat <- SATES(D[M_set], Y[M_set], pscore_M, bca_M, cate_M, mem, X1_cfg_M,
+               effect_modifiers = em_M)
+  fim <- FIS(Z, CATE = cate$estimates$CATE, M_set = M_set, W = W)
 
   list(BLP = blp, SATES = sat, FIS = fim)
 }
@@ -349,11 +396,13 @@ single_fold <- function(Y, D, Z, A_set, M_set,
 # =========================
 # Initialize result containers
 # =========================
-initializer.for.splits <- function(Z, num_folds, quantile_cutoffs){
+initializer.for.splits <- function(Z, num_folds, quantile_cutoffs, W = NULL){
   p <- ncol(Z); K <- length(quantile_cutoffs) + 1L
+  blp_rows <- c("beta.1", "beta.2")
+  if (!is.null(W)) blp_rows <- c(blp_rows, paste0("W.", make.names(colnames(W))))
   list(
-    BLP    = array(NA_real_, c(2, 7, num_folds),
-                   dimnames = list(c("beta.1","beta.2"),
+    BLP    = array(NA_real_, c(length(blp_rows), 7, num_folds),
+                   dimnames = list(blp_rows,
                                    c("Estimate","CB lower","CB upper","Std. Error","z value","Pr(<z)","Pr(>z)"),
                                    NULL)),
     SATES  = array(NA_real_, c(K, 7, num_folds),
@@ -371,14 +420,15 @@ initializer.for.splits <- function(Z, num_folds, quantile_cutoffs){
 # =========================
 for.output <- function(result, significance_level = 0.05){
   folds <- dim(result$BLP)[3]
-  blp <- matrix(NA_real_, 1, 4, dimnames=list("beta.2", c("Estimate","CB lower","CB upper","P value")))
+  blp_rows <- rownames(result$BLP)
+  blp <- matrix(NA_real_, length(blp_rows), 4, dimnames=list(blp_rows, c("Estimate","CB lower","CB upper","P value")))
   sat <- matrix(NA_real_, dim(result$SATES)[1], 4, dimnames=list(rownames(result$SATES), c("Estimate","CB lower","CB upper","P value")))
 
-  # BLP
-  blp[, "Estimate"]  <- mean(result$BLP["beta.2","Estimate",], na.rm = TRUE)
-  zsum               <- sum(result$BLP["beta.2","z value",], na.rm = TRUE) / sqrt(folds)
-  blp[, "P value"]   <- 2*pnorm(-abs(zsum))
+  # BLP: beta.1 (ATE), beta.2 (PES x T), and any covariate x T terms (W.*)
   z                  <- stats::qnorm(1 - significance_level/2)
+  blp[, "Estimate"]  <- apply(result$BLP[,"Estimate",,drop = FALSE], 1, mean, na.rm = TRUE)
+  zsum               <- apply(result$BLP[,"z value",,drop = FALSE], 1, function(x) sum(x, na.rm = TRUE)) / sqrt(folds)
+  blp[, "P value"]   <- 2*pnorm(-abs(zsum))
   se_hat             <- abs(blp[, "Estimate"]) / pmax(abs(zsum), 1e-12)
   blp[, "CB lower"]  <- blp[, "Estimate"] - z * se_hat
   blp[, "CB upper"]  <- blp[, "Estimate"] + z * se_hat
@@ -403,15 +453,28 @@ for.output <- function(result, significance_level = 0.05){
 # =========================
 M_learner <- function(Y, D, Z, num_folds, seed,
                       learner_propensity_score = "constant",
-                      base_learners, quantile_cutoffs, significance_level = 0.05){
+                      base_learners, quantile_cutoffs, significance_level = 0.05,
+                      W = NULL, residualize_prs = FALSE){
 
   set.seed(seed)
   n <- nrow(Z); p <- ncol(Z)
+
+  if (!is.null(W)) {
+    W <- as.matrix(W)
+    if (nrow(W) != n) stop("Covariate file must have the same number of rows (individuals) as the PRS file.")
+    if (anyNA(W))     stop("Covariates contain missing values; impute or drop individuals first.")
+    if (any(apply(W, 2, stats::var) == 0)) stop("Covariates contain a constant column.")
+    if (is.null(colnames(W))) colnames(W) <- paste0("COV", seq_len(ncol(W)))
+    if (residualize_prs) Z <- residualize_on(Z, W)
+  } else if (residualize_prs) {
+    stop("--residualize_prs requires --covariates.")
+  }
+
   fold.id <- sample(rep(seq_len(num_folds), length.out = n))
   parts   <- split(seq_len(n), fold.id)
 
   score  <- propensity_score(Z, D, learner = learner_propensity_score)
-  store  <- initializer.for.splits(Z, num_folds - 1L, quantile_cutoffs)
+  store  <- initializer.for.splits(Z, num_folds - 1L, quantile_cutoffs, W = W)
 
   for (k in 2:num_folds){
     A_set <- unlist(parts[1:(k-1)], use.names = FALSE)
@@ -420,7 +483,8 @@ M_learner <- function(Y, D, Z, num_folds, seed,
     one <- single_fold(Y, D, Z, A_set, M_set,
                        propensity_score = score$estimates,
                        base_learners    = base_learners,
-                       quantile_cutoffs = quantile_cutoffs)
+                       quantile_cutoffs = quantile_cutoffs,
+                       W                = W)
 
     store$BLP[,,k-1]    <- one$BLP$generic_targets
     store$SATES[,,k-1]  <- one$SATES$generic_targets
@@ -484,6 +548,7 @@ plot_sates_png <- function(m_obj,
   line_df <- data.frame(y = ate, label = "ATE")
 
   p <- ggplot2::ggplot(SATE_df, ggplot2::aes(x = Group, y = Estimate)) +
+    ggplot2::scale_x_discrete() +
     ggplot2::geom_rect(data = band_df,
                        ggplot2::aes(xmin = xmin, xmax = xmax, ymin = ymin, ymax = ymax, fill = label),
                        inherit.aes = FALSE, alpha = 0.12, color = NA) +
@@ -559,7 +624,14 @@ option_list <- list(
   make_option("--fis_file", action = "store", default = NULL, type = "character",
               help = "Output path for Feature Importance Scores (text file)"),
   make_option("--output_path", action = "store", default = NULL, type = "character",
-            help = "output_path for saving CSV outputs: PESxT.csv, ATE_in_each_group.csv, feature_importance.csv")
+            help = "output_path for saving CSV outputs: PESxT.csv, ATE_in_each_group.csv, feature_importance.csv"),
+  make_option("--covariates", action = "store", default = NULL, type = "character",
+              help = paste("Optional NxK covariate file with header (e.g., top genetic PCs computed within",
+                           "the analyzed sample; numeric only). Adjusts the PES x T test, subgroup ATEs,",
+                           "and FIS for covariate main effects and covariate x treatment interactions.")),
+  make_option("--residualize_prs", action = "store_true", default = FALSE,
+              help = paste("Regress each PRS on --covariates and use the residuals to build the PES",
+                           "(removes linear ancestry gradients from the PRS). Requires --covariates."))
 )
 
 opt <- parse_args(OptionParser(option_list = option_list))
@@ -584,11 +656,20 @@ alpha         <- opt$significance_level
 plot_file     <- opt$plot_file
 fis_file      <- opt$fis_file
 output_path   <- opt$output_path
+cov_file      <- opt$covariates
+resid_prs     <- isTRUE(opt$residualize_prs)
 
 # ---- Load data ----
 Y <- as.matrix(fread(Y_file))
 D <- as.matrix(fread(D_file))
 Z <- as.matrix(fread(Z_file))
+W <- NULL
+if (!is.null(cov_file) && nzchar(cov_file)) {
+  W <- as.matrix(fread(cov_file))
+  if (!is.numeric(W)) stop("Covariate file must be all-numeric (one-hot encode categorical covariates).")
+  cat("Adjusting for", ncol(W), "covariate(s):", paste(colnames(W), collapse = ", "), "\n")
+  if (resid_prs) cat("PRS residualized on covariates before learning the PES.\n")
+}
 
 # ---- Run M-learner ----
 res <- M_learner(
@@ -598,12 +679,23 @@ res <- M_learner(
   learner_propensity_score = prop_learner,
   base_learners      = base_learners,
   quantile_cutoffs   = quantiles,
-  significance_level = alpha
+  significance_level = alpha,
+  W                  = W,
+  residualize_prs    = resid_prs
 )
 
 # ---- Print results ----
 cat("\n===== PESxT interaction results =====\n")
-print(res$BLP)
+if (!is.null(W)) cat("(adjusted for covariate main effects and covariate x treatment interactions)\n")
+print(res$BLP["beta.2", , drop = FALSE])
+
+cov_rows <- grep("^W\\.", rownames(res$BLP), value = TRUE)
+if (length(cov_rows) > 0) {
+  cat("\n===== Covariate x treatment interactions (jointly fitted with PESxT) =====\n")
+  cov_tab <- res$BLP[cov_rows, , drop = FALSE]
+  rownames(cov_tab) <- sub("^W\\.", "", cov_rows)
+  print(cov_tab)
+}
 
 cat("\n===== ATE in each subgroup =====\n")
 print(res$SATES)
@@ -636,4 +728,11 @@ if (!is.null(output_path) && nzchar(output_path)) {
       " - ", blp_path,  "\n",
       " - ", sates_path,"\n",
       " - ", fis_path,  "\n", sep = "")
+
+  if (length(cov_rows) > 0) {
+    cov_path <- paste0(output_path, "covariate_x_T.csv")
+    cov_df   <- data.frame(covariate = rownames(cov_tab), cov_tab, row.names = NULL, check.names = FALSE)
+    utils::write.csv(cov_df, cov_path, row.names = FALSE)
+    cat(" - ", cov_path, "\n", sep = "")
+  }
 }
